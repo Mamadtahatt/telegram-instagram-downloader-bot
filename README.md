@@ -1,3 +1,5 @@
+[Read in Persian (فارسی)](README-fa.md)
+
 # IGDL Bot
 
 A Telegram bot that downloads Instagram reels, posts and carousels and sends them back to you in chat. Built with aiogram 3 (async).
