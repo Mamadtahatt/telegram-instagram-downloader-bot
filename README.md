@@ -93,6 +93,10 @@ The bot will then download with your account. Note that a private account still 
 - `bot.db` — SQLite database (users, channels, admins, downloads, settings, caches), created on first run
 - `downloads/` — archived downloads, one folder per user
 
+## Credits
+
+Music recognition runs on [ShazamIO](https://github.com/shazamio/ShazamIO) — thanks to its developer, dotX12.
+
 ## License
 
 MIT
