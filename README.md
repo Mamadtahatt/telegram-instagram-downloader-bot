@@ -26,8 +26,8 @@ A Telegram bot that downloads Instagram reels, posts and carousels and sends the
 ## Install
 
 ```bash
-git clone https://github.com/<username>/igdl-bot.git
-cd igdl-bot
+git clone https://github.com/Mamadtahatt/telegram-instagram-downloader-bot.git
+cd telegram-instagram-downloader-bot
 pip install aiogram yt-dlp instaloader ShazamIo
 ```
 
