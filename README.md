@@ -26,7 +26,8 @@ Send an Instagram link and get the reel, post, photo, video, or carousel back in
 | 🖼️ **Photos & carousels** | Download photo posts directly at the best available quality. Multi-slide posts are sent as Telegram albums instead of flooding the chat. |
 | 📝 **Original captions** | The Instagram caption is attached to the downloaded media. |
 | 🎵 **Music search** | Tap **Search music** under a video to identify its song with Shazam and download a matching MP3 from YouTube. |
-| ⚡ **Download cache** | Repeated posts and songs are re-sent from Telegram's `file_id` cache — no second download and no second upload. |
+| ⚡ **Fast mode** | Reel metadata is prefetched while the quality buttons are shown. Best quality can be sent directly from Instagram's CDN, so Telegram fetches the file without a bot-side download and re-upload; other qualities reuse the prefetched metadata and download with four concurrent fragments. |
+| 🗂️ **Download cache** | Repeated posts and songs are re-sent from Telegram's `file_id` cache — no second download and no second upload. |
 | 🌍 **4 languages** | Persian, Arabic, English, and Russian. Users choose on first `/start` and can change later. |
 | 👥 **Forced join** | Optionally require users to join one or more Telegram channels before using the bot. |
 | 🛡️ **Admin panel** | Manage users, broadcasts, blocks, channels, download history, daily reports, and cooldowns from Telegram. |
@@ -44,7 +45,9 @@ Language + forced-join check
       ├── Already cached? ──► Re-send instantly by Telegram file_id
       │
       ▼
-Reel/video ──► Choose quality ──► Download with yt-dlp
+Reel/video ──► Prefetch metadata + choose quality
+                    ├── Direct CDN send when possible
+                    └── Fast yt-dlp download otherwise
 Photo/carousel ─────────────────► Download with instaloader
       │
       ▼
@@ -162,7 +165,9 @@ Cookies do not unlock private accounts you do not follow. Your Instagram account
 
 ## 🧠 How it works
 
-- **Videos and reels** are downloaded with `yt-dlp`.
+- **Videos and reels** use fast mode: metadata is prefetched in the background while the quality picker is open. Best quality (and 720p when a matching combined file is available) can be sent directly from Instagram's CDN, letting Telegram fetch it without a bot-side download and re-upload. If direct sending is not possible, the prefetched metadata is reused and `yt-dlp` downloads with four concurrent fragments.
+- Forced-join membership checks run in parallel and are cached for two minutes; tapping **I've joined** always forces a fresh check.
+- Archiving and database recording happen in the background after the file reaches the user, while the Telegram `file_id` cache and music button stay available.
 - **Photo posts and carousels** are downloaded with `instaloader`, because yt-dlp only handles video formats.
 - Failed Instagram downloads are retried up to three times, since Instagram sometimes returns an empty response for a short period.
 - After a successful send, Telegram's `file_id` is saved in SQLite. A repeated link is re-sent from cache without downloading or uploading the file again.

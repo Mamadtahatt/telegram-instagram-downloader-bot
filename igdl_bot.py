@@ -894,15 +894,29 @@ async def check_bot_admin(bot, channel):
     return "not_admin"
 
 
-async def has_joined_all(bot, user_id):
-    """If there are no forced-join channels, there is no forced join."""
+MEMBERSHIP_CACHE = {}
+MEMBERSHIP_CACHE_TTL = 120  # seconds
+
+
+async def has_joined_all(bot, user_id, force=False):
+    """اگر هیچ کانالی در جوین اجباری نباشد، جوین اجباری هم نیست.
+
+    کانال‌ها موازی بررسی می‌شوند و نتیجه دو دقیقه کش می‌شود. با
+    force=True کش نادیده گرفته می‌شود (برای دکمه «عضو شدم»)."""
     channels = load_channels()
     if not channels:
         return True
-    for ch in channels:
-        if not await is_channel_member(bot, user_id, ch):
-            return False
-    return True
+    key = (user_id, tuple(channels))
+    now = time.monotonic()
+    cached = MEMBERSHIP_CACHE.get(key)
+    if not force and cached is not None and cached[0] > now:
+        return cached[1]
+    results = await asyncio.gather(
+        *(is_channel_member(bot, user_id, ch) for ch in channels)
+    )
+    joined = all(results)
+    MEMBERSHIP_CACHE[key] = (now + MEMBERSHIP_CACHE_TTL, joined)
+    return joined
 
 
 async def send_join_prompt(bot, chat_id, lang):
@@ -957,6 +971,79 @@ COOKIES_FILE = os.path.join(BASE_DIR, "cookies.txt")
 DOWNLOAD_ATTEMPTS = 3
 DOWNLOAD_RETRY_DELAY = 5
 
+# Fast mode: Telegram can fetch a direct URL up to 20 MB.
+FAST_DIRECT_MAX_BYTES = 20 * 1024 * 1024
+BACKGROUND_TASKS = set()
+
+
+def spawn_background(coro):
+    """Run a background task and keep a reference to it so it is not
+    garbage-collected halfway through."""
+    task = asyncio.create_task(coro)
+    BACKGROUND_TASKS.add(task)
+    task.add_done_callback(BACKGROUND_TASKS.discard)
+    return task
+
+async def prefetch_instagram(url):
+    """اطلاعات ریل را پیشاپیش می‌گیرد تا هنگام انتخاب کیفیت آماده باشد.
+
+    خروجی yt-dlp هم به‌صورت فایل نگه داشته می‌شود؛ اگر ارسال مستقیم
+    ممکن نبود، دانلود با --load-info-json از همان اطلاعات استفاده
+    می‌کند و مرحله استخراج از اینستاگرام دوباره انجام نمی‌شود.
+    اگر پیش‌بارگذاری نشد None برمی‌گرداند و مسیر عادی ادامه پیدا می‌کند."""
+    started = time.monotonic()
+    folder = tempfile.mkdtemp(prefix="igdl_prefetch_")
+    info_path = os.path.join(folder, "prefetch.info.json")
+    command = [
+        YTDLP,
+        "--no-playlist",
+        "--no-warnings",
+        "--dump-single-json",
+        "-f",
+        "best",
+    ]
+    if os.path.isfile(COOKIES_FILE):
+        command += ["--cookies", COOKIES_FILE]
+    command.append(url)
+    try:
+        result = await asyncio.to_thread(
+            subprocess.run, command, capture_output=True, text=True, timeout=90
+        )
+        if result.returncode != 0 or not result.stdout.strip():
+            raise RuntimeError("prefetch failed")
+        info = json.loads(result.stdout)
+        with open(info_path, "w", encoding="utf-8") as fh:
+            fh.write(result.stdout)
+        print(
+            "FAST prefetch ready in "
+            f"{time.monotonic() - started:.1f}s: {extract_post_id(url) or url}"
+        )
+        return {"info": info, "info_path": info_path, "folder": folder}
+    except Exception as exc:
+        print("FAST prefetch failed; using the normal path:", exc)
+        shutil.rmtree(folder, ignore_errors=True)
+        return None
+
+def cleanup_prefetch(prefetch):
+    if prefetch and prefetch.get("folder"):
+        shutil.rmtree(prefetch["folder"], ignore_errors=True)
+
+def discard_prefetch_task(task):
+    """Discard a prefetch that is no longer needed and clean its folder."""
+    if task is None:
+        return
+    if task.done():
+        if not task.cancelled() and task.exception() is None:
+            cleanup_prefetch(task.result())
+        return
+    task.cancel()
+
+    def _cleanup(done_task):
+        if not done_task.cancelled() and done_task.exception() is None:
+            cleanup_prefetch(done_task.result())
+
+    task.add_done_callback(_cleanup)
+
 
 async def download_photo_post(url, folder):
     """Download an Instagram photo post with instaloader.
@@ -989,48 +1076,90 @@ async def download_photo_post(url, folder):
     return files
 
 
-async def download_instagram(url, folder, quality="best"):
+async def download_instagram(url, folder, quality="best", info_path=None):
     """Download a link with yt-dlp at the requested quality.
-    If the download fails, retry a few times with a delay.
-    (yt-dlp runs in a separate thread so the event loop doesn't block.)
-    With --write-info-json the post's info (including its caption) is
-    saved next to the file; json files are never sent.
-    Photo posts: yt-dlp only handles video and rejects posts without
-    video, so photo posts are downloaded with instaloader."""
+
+    If prefetched metadata is available, the first attempt loads it
+    with --load-info-json and skips a second Instagram extraction.
+    Downloads use four concurrent fragments. Failures are retried a
+    few times with a delay. Photo posts fall back to instaloader
+    because yt-dlp only handles video.
+    """
     template = os.path.join(folder, "%(id)s.%(ext)s")
-    command = [YTDLP, "--no-playlist", "--write-info-json", "-f", quality, "-o", template]
-    if os.path.isfile(COOKIES_FILE):
-        command += ["--cookies", COOKIES_FILE]
-    command.append(url)
+
+    def build_command(use_prefetch):
+        if use_prefetch:
+            return [
+                YTDLP,
+                "--load-info-json",
+                info_path,
+                "--write-info-json",
+                "--concurrent-fragments",
+                "4",
+                "-f",
+                quality,
+                "-o",
+                template,
+            ]
+        command = [
+            YTDLP,
+            "--no-playlist",
+            "--write-info-json",
+            "--concurrent-fragments",
+            "4",
+            "-f",
+            quality,
+            "-o",
+            template,
+        ]
+        if os.path.isfile(COOKIES_FILE):
+            command += ["--cookies", COOKIES_FILE]
+        command.append(url)
+        return command
+
+    use_prefetch = bool(info_path and os.path.isfile(info_path))
     last_error = None
-    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+    attempts = DOWNLOAD_ATTEMPTS + (1 if use_prefetch else 0)
+    for attempt in range(1, attempts + 1):
         result = await asyncio.to_thread(
-            subprocess.run, command, capture_output=True, text=True, timeout=600
+            subprocess.run,
+            build_command(use_prefetch),
+            capture_output=True,
+            text=True,
+            timeout=600,
         )
         if result.returncode == 0:
             break
         last_line = (result.stderr or result.stdout).strip().splitlines()
-        last_error = last_line[-1][:300] if last_line else "دانلود ناموفق بود"
-        # Photo post: yt-dlp has no photos; download it with instaloader directly
-        # ("no video in this post" comes from single photos, "no video formats found"
-        # from photo carousels)
+        last_error = last_line[-1][:300] if last_line else "download failed"
+        if use_prefetch:
+            # The direct CDN links in prefetched metadata can expire.
+            # Extract the post again immediately instead of retrying
+            # the same stale metadata.
+            print("FAST prefetched info did not work; extracting again")
+            use_prefetch = False
+            continue
+        # Photo post: yt-dlp has no photos; download it with instaloader
+        # directly ("no video in this post" comes from single photos,
+        # "no video formats found" from photo carousels).
         if (
             "no video in this post" in last_error.lower()
             or "no video formats found" in last_error.lower()
         ):
             print("Photo post; downloading with instaloader")
             return await download_photo_post(url, folder)
-        print(f"Download failed (attempt {attempt} of {DOWNLOAD_ATTEMPTS}): {last_error}")
-        if attempt < DOWNLOAD_ATTEMPTS:
+        print(f"Download failed (attempt {attempt} of {attempts}): {last_error}")
+        if attempt < attempts:
             await asyncio.sleep(DOWNLOAD_RETRY_DELAY)
     else:
-        # If it was a post and yt-dlp produced no file (e.g. a photo carousel), try instaloader
+        # If it was a post and yt-dlp produced no file (e.g. a photo
+        # carousel), try instaloader as a last resort.
         if is_post_link(url):
             try:
                 return await download_photo_post(url, folder)
             except Exception as exc:
                 print("Downloading the post with instaloader failed too:", exc)
-        raise RuntimeError(last_error or "دانلود ناموفق بود")
+        raise RuntimeError(last_error or "download failed")
     files = [
         os.path.join(folder, name)
         for name in sorted(os.listdir(folder))
@@ -1086,12 +1215,184 @@ def get_media_caption(folder, media_path):
     return caption
 
 
-async def download_and_send(bot, chat_id, user_id, url, lang, quality="best", status_id=None):
+def caption_from_info(info):
+    caption = ((info or {}).get("description") or (info or {}).get("title") or "").strip()
+    if not caption:
+        return None
+    if len(caption) > MAX_CAPTION_LEN:
+        caption = caption[: MAX_CAPTION_LEN - 1].rstrip() + "…"
+    return caption
+
+
+def direct_media_from_prefetch(prefetch, choice):
+    """لینک مستقیم CDN را برای ارسال بدون دانلود/آپلود پیدا می‌کند.
+
+    فقط وقتی کیفیت انتخابی دقیقاً با یک فایل آماده صدا+تصویر جور است:
+    «بهترین» از خروجی خود yt-dlp و 720p فقط وقتی ارتفاع فایل معلوم و
+    حداکثر ۷۲۰ باشد. برای 1080p و 480p مسیر دانلود عادی استفاده می‌شود
+    تا کیفیت درخواستی کاربر عوض نشود."""
+    if not prefetch or choice not in ("best", "720"):
+        return None
+    info = prefetch.get("info") or {}
+    candidate = None
+    if choice == "best" and info.get("url"):
+        candidate = info
+    else:
+        candidates = []
+        for fmt in info.get("formats") or []:
+            if not fmt.get("url"):
+                continue
+            if (fmt.get("ext") or "").lower() not in ("mp4", "mov", "webm"):
+                continue
+            if fmt.get("vcodec") == "none" or fmt.get("acodec") == "none":
+                continue
+            height = fmt.get("height")
+            if choice == "720" and (not height or height > 720):
+                continue
+            candidates.append(fmt)
+        if candidates:
+            candidate = max(
+                candidates,
+                key=lambda f: (
+                    f.get("height") or 0,
+                    f.get("tbr") or 0,
+                    f.get("filesize") or f.get("filesize_approx") or 0,
+                ),
+            )
+    if not candidate or not candidate.get("url"):
+        return None
+    size = candidate.get("filesize") or candidate.get("filesize_approx")
+    if not size and candidate.get("tbr") and info.get("duration"):
+        size = candidate["tbr"] * 1000 / 8 * info["duration"]
+    if size and size > FAST_DIRECT_MAX_BYTES:
+        return None
+    return {
+        "url": candidate["url"],
+        "caption": caption_from_info(info),
+        "size": size,
+    }
+
+
+async def archive_downloads_background(user_id, url, jobs, folder, chat_id, post_id):
+    """Archive downloads and record them after the user has the file."""
+    try:
+        for job in jobs:
+            archived = await asyncio.to_thread(
+                record_download, user_id, url, job["path"]
+            )
+            if post_id and job.get("file_id"):
+                save_cached_media(
+                    post_id,
+                    job["file_id"],
+                    job["media_type"],
+                    job.get("caption"),
+                    archived,
+                    url,
+                )
+            if job.get("is_video") and job.get("sent_id"):
+                MUSIC_FILES[(chat_id, job["sent_id"])] = archived
+    except Exception as exc:
+        print("FAST background archiving failed:", exc)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+async def archive_direct_background(
+    chat_id, user_id, url, quality, prefetch, sent_id, post_id, caption, file_id
+):
+    """After a direct send, download a local copy in the background for
+    the archive and music search. The user does not wait for this."""
+    folder = tempfile.mkdtemp(prefix="igdl_archive_")
+    try:
+        files = await download_instagram(
+            url,
+            folder,
+            quality,
+            info_path=(prefetch or {}).get("info_path"),
+        )
+        video = next(
+            (
+                path
+                for path in files
+                if os.path.splitext(path)[1].lower() in VIDEO_EXTS
+            ),
+            files[0] if files else None,
+        )
+        if not video:
+            return
+        archived = await asyncio.to_thread(record_download, user_id, url, video)
+        if post_id and file_id:
+            save_cached_media(post_id, file_id, "video", caption, archived, url)
+        if sent_id:
+            MUSIC_FILES[(chat_id, sent_id)] = archived
+    except Exception as exc:
+        print("FAST direct-send archiving failed:", exc)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+        cleanup_prefetch(prefetch)
+
+
+async def try_direct_send(
+    bot, chat_id, user_id, url, lang, choice, quality, prefetch, status_id=None
+):
+    """اگر شد، فایل را با لینک مستقیم CDN می‌فرستد.
+
+    در این مسیر فایل روی سرور ربات دانلود و دوباره آپلود نمی‌شود؛
+    تلگرام خودش آن را از CDN اینستاگرام می‌گیرد. اگر تلگرام لینک را
+    قبول نکرد False برمی‌گرداند تا مسیر دانلود عادی اجرا شود."""
+    direct = direct_media_from_prefetch(prefetch, choice)
+    if not direct:
+        return False
+    started = time.monotonic()
+    try:
+        sent = await bot.send_video(
+            chat_id,
+            direct["url"],
+            caption=direct["caption"],
+            reply_markup=music_button(lang),
+        )
+    except Exception as exc:
+        print("FAST direct send failed; using normal download:", exc)
+        return False
+    LAST_DOWNLOAD[user_id] = time.time()
+    post_id = extract_post_id(url)
+    file_id = sent.video.file_id if sent is not None and sent.video else None
+    if post_id and file_id:
+        save_cached_media(
+            post_id, file_id, "video", direct["caption"], None, url
+        )
+    spawn_background(
+        archive_direct_background(
+            chat_id,
+            user_id,
+            url,
+            quality,
+            prefetch,
+            sent.message_id if sent is not None else None,
+            post_id,
+            direct["caption"],
+            file_id,
+        )
+    )
+    if status_id:
+        await delete_message(bot, chat_id, status_id)
+    print(
+        "FAST direct send finished in "
+        f"{time.monotonic() - started:.1f}s: {post_id or url}"
+    )
+    return True
+
+
+async def download_and_send(
+    bot, chat_id, user_id, url, lang, quality="best", status_id=None, prefetch=None
+):
     """Download a link at the requested quality and send its file.
+
     If a status_id is given, that "downloading..." message is reused
-    instead of sending a new one.
-    If the post was already downloaded, don't download it again; the
-    file is re-sent by its Telegram file_id."""
+    instead of sending a new one. If the post was already downloaded,
+    it is re-sent by Telegram file_id instead of downloading again.
+    Archiving happens in the background after sending.
+    """
     if status_id is None:
         status = await send_message(bot, chat_id, t(lang, "downloading"))
         status_id = status.message_id if status else None
@@ -1102,11 +1403,24 @@ async def download_and_send(bot, chat_id, user_id, url, lang, quality="best", st
         if cached:
             if await send_cached_post(bot, chat_id, lang, cached):
                 await delete_message(bot, chat_id, status_id)
+                cleanup_prefetch(prefetch)
                 return
             clear_cached_media(post_id)
     folder = tempfile.mkdtemp(prefix="igdl_")
+    archive_jobs = []
+    archive_in_background = False
+    started = time.monotonic()
     try:
-        files = await download_instagram(url, folder, quality)
+        files = await download_instagram(
+            url,
+            folder,
+            quality,
+            info_path=(prefetch or {}).get("info_path"),
+        )
+        print(
+            "FAST download ready in "
+            f"{time.monotonic() - started:.1f}s: {post_id or url}"
+        )
         ok_files = []
         for path in files:
             if os.path.getsize(path) > MAX_FILE_BYTES:
@@ -1122,7 +1436,7 @@ async def download_and_send(bot, chat_id, user_id, url, lang, quality="best", st
             for p in ok_files
         )
         if not albumable:
-            # Single file, or files that can't go in an album: send one by one
+            # Single file, or files that cannot go in an album: send one by one
             for path in ok_files:
                 ext = os.path.splitext(path)[1].lower()
                 is_video = ext in VIDEO_EXTS
@@ -1131,16 +1445,31 @@ async def download_and_send(bot, chat_id, user_id, url, lang, quality="best", st
                     bot, chat_id, path, caption=file_caption,
                     reply_markup=music_button(lang) if is_video else None,
                 )
-                archived = record_download(user_id, url, path)
                 # After each successful file, this user's cooldown restarts
                 LAST_DOWNLOAD[user_id] = time.time()
-                # Save the file_id for re-sending later
-                if post_id and sent is not None:
+                file_id, media_type = (None, None)
+                if sent is not None:
                     file_id, media_type = extract_file_id(sent, ext)
-                    if file_id:
-                        save_cached_media(post_id, file_id, media_type, file_caption, archived, url)
-                if is_video and archived and sent is not None:
-                    MUSIC_FILES[(chat_id, sent.message_id)] = archived
+                # Save the file_id immediately so a repeated link is
+                # instant; the archive path is added in the background.
+                if post_id and file_id:
+                    save_cached_media(
+                        post_id, file_id, media_type, file_caption, None, url
+                    )
+                if is_video and sent is not None:
+                    # Until archiving finishes, music search uses the
+                    # temporary file.
+                    MUSIC_FILES[(chat_id, sent.message_id)] = path
+                archive_jobs.append(
+                    {
+                        "path": path,
+                        "sent_id": sent.message_id if sent is not None else None,
+                        "file_id": file_id,
+                        "media_type": media_type,
+                        "caption": file_caption,
+                        "is_video": is_video,
+                    }
+                )
         else:
             # Multiple slides: album (one message); caption only on the first file
             media_list = []
@@ -1153,27 +1482,54 @@ async def download_and_send(bot, chat_id, user_id, url, lang, quality="best", st
                 else:
                     media_list.append(InputMediaPhoto(media=media, caption=item_caption))
             sent_messages = await send_album(bot, chat_id, media_list)
-            first_video_archive = None
+            first_video_job = None
             for i, path in enumerate(ok_files):
-                archived = record_download(user_id, url, path)
                 # After each successful file, this user's cooldown restarts
                 LAST_DOWNLOAD[user_id] = time.time()
                 ext = os.path.splitext(path)[1].lower()
-                if first_video_archive is None and ext in VIDEO_EXTS:
-                    first_video_archive = archived
-                # Save the file_id for re-sending later
+                is_video = ext in VIDEO_EXTS
                 sent = sent_messages[i] if i < len(sent_messages) else None
-                if post_id and sent is not None:
+                file_id, media_type = (None, None)
+                if sent is not None:
                     file_id, media_type = extract_file_id(sent, ext)
-                    if file_id:
-                        save_cached_media(
-                            post_id, file_id, media_type,
-                            caption if i == 0 else None, archived, url,
-                        )
-            if first_video_archive:
-                await send_music_button_message(bot, chat_id, lang, first_video_archive)
+                item_caption = caption if i == 0 else None
+                if post_id and file_id:
+                    save_cached_media(
+                        post_id, file_id, media_type, item_caption, None, url
+                    )
+                job = {
+                    "path": path,
+                    "sent_id": sent.message_id if sent is not None else None,
+                    "file_id": file_id,
+                    "media_type": media_type,
+                    "caption": item_caption,
+                    "is_video": is_video,
+                }
+                archive_jobs.append(job)
+                if first_video_job is None and is_video:
+                    first_video_job = job
+            if first_video_job:
+                music_sent = await send_music_button_message(
+                    bot, chat_id, lang, first_video_job["path"]
+                )
+                if music_sent is not None:
+                    first_video_job["sent_id"] = music_sent.message_id
+        if archive_jobs:
+            archive_in_background = True
+            spawn_background(
+                archive_downloads_background(
+                    user_id, url, archive_jobs, folder, chat_id, post_id
+                )
+            )
         await delete_message(bot, chat_id, status_id)
     except Exception as exc:
+        if archive_jobs and not archive_in_background:
+            archive_in_background = True
+            spawn_background(
+                archive_downloads_background(
+                    user_id, url, archive_jobs, folder, chat_id, post_id
+                )
+            )
         await delete_message(bot, chat_id, status_id)
         error = str(exc)
         # If Instagram blocked the anonymous download, send a plain message
@@ -1187,7 +1543,9 @@ async def download_and_send(bot, chat_id, user_id, url, lang, quality="best", st
         else:
             await send_message(bot, chat_id, t(lang, "failed", error=exc))
     finally:
-        shutil.rmtree(folder, ignore_errors=True)
+        cleanup_prefetch(prefetch)
+        if not archive_in_background:
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1795,14 +2153,13 @@ async def handle_message(message: types.Message):
         await send_message(bot, chat_id, t(lang or "en", "blocked"))
         return
 
-    # If no language is chosen yet, it can only be picked with /start
-    # (a link sent before choosing a language is not downloaded; the
-    # user sends it again later)
+    # No language yet: it can only be chosen with /start
+    # (a link sent before choosing is not downloaded; resend it later)
     if lang is None:
         await send_message(bot, chat_id, NEED_START_TEXT)
         return
 
-    # Forced join: after choosing a language, the user must join the channel first
+    # Forced join: after choosing a language, join the channel first
     if not await has_joined_all(bot, user_id):
         await send_join_prompt(bot, chat_id, lang)
         return
@@ -1818,8 +2175,8 @@ async def handle_message(message: types.Message):
         await send_message(bot, chat_id, t(lang, "cooldown", seconds=remaining))
         return
 
-    # If a link was already downloaded, re-send the same file (no download
-    # and no quality picker); only fresh links reach the quality picker
+    # If a link was already downloaded, re-send the cached file
+    # (no download, no quality picker); only new links ask quality
     uncached = []
     for link in links:
         post_id = extract_post_id(link)
@@ -1833,8 +2190,8 @@ async def handle_message(message: types.Message):
     if not uncached:
         return
 
-    # Posts (/p/ links) download directly at the best quality; no quality
-    # is asked for posts. Only reels reach the quality picker.
+    # Posts (/p/ links) download directly at the best quality; no
+    # quality is asked for posts. Only reels reach the quality picker.
     post_links = [link for link in uncached if is_post_link(link)]
     reel_links = [link for link in uncached if not is_post_link(link)]
     for link in post_links:
@@ -1842,12 +2199,23 @@ async def handle_message(message: types.Message):
     if not reel_links:
         return
 
-    # Ask for the quality first; the download starts after the choice
+    # Fast mode: fetch reel metadata in the background while the
+    # quality buttons are shown, so extraction is already done when
+    # the user taps a quality.
+    prefetch_tasks = [
+        asyncio.create_task(prefetch_instagram(link)) for link in reel_links
+    ]
     sent = await send_message(
         bot, chat_id, t(lang, "choose_quality"), reply_markup=quality_keyboard(lang)
     )
     if sent is not None:
-        QUALITY_PENDING[(user_id, sent.message_id)] = reel_links
+        QUALITY_PENDING[(user_id, sent.message_id)] = {
+            "urls": reel_links,
+            "prefetches": prefetch_tasks,
+        }
+    else:
+        for task in prefetch_tasks:
+            discard_prefetch_task(task)
 
 
 # ---------------------------------------------------------------------------
@@ -1860,12 +2228,12 @@ async def cb_check_join(callback: types.CallbackQuery):
     chat_id = callback.message.chat.id if callback.message else None
     message_id = callback.message.message_id if callback.message else None
 
-    if await has_joined_all(callback.bot, user_id):
+    if await has_joined_all(callback.bot, user_id, force=True):
         await callback.answer()
         lang = get_lang(user_id)
         if chat_id and message_id:
             if lang is None:
-                # No language chosen yet; now it's time to choose one
+                # No language chosen yet; now it is time to choose one
                 await edit_message(
                     callback.bot,
                     chat_id,
@@ -1913,21 +2281,31 @@ async def cb_quality(callback: types.CallbackQuery):
     choice = callback.data.split(":", 1)[1]
     lang = get_lang(user_id) or "en"
 
+    pending = QUALITY_PENDING.pop((user_id, message_id), None)
+    # Compatibility with the old in-memory shape if the bot was
+    # updated while a quality choice was pending.
+    if isinstance(pending, list):
+        pending = {"urls": pending, "prefetches": []}
+    urls = (pending or {}).get("urls") or []
+    prefetch_tasks = (pending or {}).get("prefetches") or []
+
     if choice == "cancel":
-        QUALITY_PENDING.pop((user_id, message_id), None)
+        for task in prefetch_tasks:
+            discard_prefetch_task(task)
         if chat_id and message_id:
             await edit_message(callback.bot, chat_id, message_id, t(lang, "cancelled"))
         return
 
     fmt = QUALITY_FORMATS.get(choice)
-    if fmt is None:
-        return
-    urls = QUALITY_PENDING.pop((user_id, message_id), None)
-    if not urls:
+    if fmt is None or not urls:
+        for task in prefetch_tasks:
+            discard_prefetch_task(task)
         return  # This quality choice is no longer valid (e.g. already picked)
     # If a cooldown started between sending the link and picking a quality
     remaining = cooldown_remaining(user_id)
     if remaining > 0:
+        for task in prefetch_tasks:
+            discard_prefetch_task(task)
         if chat_id and message_id:
             await edit_message(
                 callback.bot, chat_id, message_id, t(lang, "cooldown", seconds=remaining)
@@ -1936,15 +2314,35 @@ async def cb_quality(callback: types.CallbackQuery):
     if chat_id and message_id:
         await edit_message(callback.bot, chat_id, message_id, t(lang, "downloading"))
     for i, url in enumerate(urls):
-        await download_and_send(
+        prefetch = None
+        if i < len(prefetch_tasks):
+            try:
+                prefetch = await prefetch_tasks[i]
+            except Exception:
+                prefetch = None
+        status_id = message_id if i == 0 else None
+        sent_direct = await try_direct_send(
             callback.bot,
             chat_id,
             user_id,
             url,
             lang,
-            quality=fmt,
-            status_id=message_id if i == 0 else None,
+            choice,
+            fmt,
+            prefetch,
+            status_id=status_id,
         )
+        if not sent_direct:
+            await download_and_send(
+                callback.bot,
+                chat_id,
+                user_id,
+                url,
+                lang,
+                quality=fmt,
+                status_id=status_id,
+                prefetch=prefetch,
+            )
 
 
 @dp.callback_query(F.data == "music")
