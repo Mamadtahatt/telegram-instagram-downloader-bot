@@ -1,29 +1,67 @@
-[Read in Persian (فارسی)](README-fa.md)
+<div align="center">
 
-# IGDL Bot
+# 📥 IGDL Bot
 
-A Telegram bot that downloads Instagram reels, posts and carousels and sends them back to you in chat. Built with aiogram 3 (async).
+### Download Instagram media directly inside Telegram
 
-## What it does
+Send an Instagram link and get the reel, post, photo, video, or carousel back in chat — with its caption, an optional music search, and no separate downloader website.
 
-- Send an Instagram link, get the media back. Reels, photo posts, video posts and carousels all work.
-- A multi-slide post comes back as one album instead of a flood of separate messages. The caption goes on the first slide.
-- For reels you pick a quality first (Best, 1080p, 720p, 480p). Photo posts download straight at best quality, no questions asked.
-- The post's caption is attached to the file.
-- Every video has a "Search music" button. It recognizes the song with Shazam, shows up to 5 similar tracks, and downloads the one you pick as an MP3 from YouTube.
-- Speaks 4 languages: Persian, Arabic, English, Russian. Each user picks theirs on first `/start` and can change it later from the welcome message.
-- Download cache: if a post was already downloaded once, the bot just re-sends it instead of downloading and uploading it again. Same for songs — a song you already got comes back instantly.
-- Per-user cooldown between downloads (10 seconds by default) so one person can't hammer the bot. You can change it or turn it off from the admin panel.
-- Optional forced join: make users join your channel(s) before the bot works for them. Leave the channel list empty and there is no forced join.
-- Admin panel (`/admin` + password): user list, broadcast message, block/unblock users, per-user download history, today's report, manage forced-join channels, and set the cooldown.
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
+[![aiogram 3](https://img.shields.io/badge/aiogram-3-2CA5E0?style=for-the-badge&logo=telegram&logoColor=white)](https://docs.aiogram.dev/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge)](LICENSE)
+[![Read in Persian](https://img.shields.io/badge/Read_in-Persian_%D9%81%D8%A7%D8%B1%D8%B3%DB%8C-00A651?style=for-the-badge)](README-fa.md)
 
-## Requirements
+[Features](#-features) · [Quick start](#-quick-start) · [Admin panel](#-admin-panel) · [Private posts](#-private-posts-and-cookies) · [Limitations](#-limitations)
+
+</div>
+
+> [!NOTE]
+> IGDL Bot is self-hosted. You run it with your own Telegram bot token, so your users, database, downloads, and settings stay on your machine or server.
+
+## ✨ Features
+
+| Feature | What it does |
+| --- | --- |
+| 🎬 **Reels & videos** | Download Instagram reels and video posts, with a quality picker: Best, 1080p, 720p, or 480p. |
+| 🖼️ **Photos & carousels** | Download photo posts directly at the best available quality. Multi-slide posts are sent as Telegram albums instead of flooding the chat. |
+| 📝 **Original captions** | The Instagram caption is attached to the downloaded media. |
+| 🎵 **Music search** | Tap **Search music** under a video to identify its song with Shazam and download a matching MP3 from YouTube. |
+| ⚡ **Download cache** | Repeated posts and songs are re-sent from Telegram's `file_id` cache — no second download and no second upload. |
+| 🌍 **4 languages** | Persian, Arabic, English, and Russian. Users choose on first `/start` and can change later. |
+| 👥 **Forced join** | Optionally require users to join one or more Telegram channels before using the bot. |
+| 🛡️ **Admin panel** | Manage users, broadcasts, blocks, channels, download history, daily reports, and cooldowns from Telegram. |
+| ⏱️ **Per-user cooldown** | Prevent one user from hammering the bot. The default wait is 10 seconds and can be changed or disabled. |
+| 🗄️ **SQLite included** | Users, settings, admins, channels, and caches are stored locally in `bot.db`; no separate database server is needed. |
+
+## 🎯 What happens when you send a link?
+
+```text
+Instagram link
+      │
+      ▼
+Language + forced-join check
+      │
+      ├── Already cached? ──► Re-send instantly by Telegram file_id
+      │
+      ▼
+Reel/video ──► Choose quality ──► Download with yt-dlp
+Photo/carousel ─────────────────► Download with instaloader
+      │
+      ▼
+Media + original caption in Telegram
+      │
+      └── Video? ──► 🎵 Search music with Shazam
+```
+
+## 🚀 Quick start
+
+### Requirements
 
 - Python 3.10 or newer
-- ffmpeg (needed for music recognition)
+- [ffmpeg](https://ffmpeg.org/) — required for music recognition
 - A Telegram bot token from [@BotFather](https://t.me/BotFather)
 
-## Install
+### 1. Clone and install
 
 ```bash
 git clone https://github.com/Mamadtahatt/telegram-instagram-downloader-bot.git
@@ -31,74 +69,135 @@ cd telegram-instagram-downloader-bot
 pip install aiogram yt-dlp instaloader ShazamIo
 ```
 
-`yt-dlp` handles videos and reels. `instaloader` handles photo posts (yt-dlp only does video). `ShazamIo` is only needed for the music search; if you don't install it, the bot still runs, the music button just won't work.
+- `yt-dlp` downloads reels and videos.
+- `instaloader` downloads photo posts and carousels.
+- `ShazamIo` powers music search. The bot still runs without it, but the music button will not work.
 
-## Setup
+### 2. Add your bot token
 
-1. Create a bot with [@BotFather](https://t.me/BotFather) and copy the token.
-2. Put the token in the `TELEGRAM_BOT_TOKEN` environment variable, or paste it into the `BOT_TOKEN` line at the top of `igdl_bot.py`.
-3. Set an admin password. The bot only stores a SHA-256 hash, never the password itself. Generate the hash and paste it into `ADMIN_PASSWORD_HASH`:
+Set the token as an environment variable:
+
+```bash
+export TELEGRAM_BOT_TOKEN="YOUR_BOT_TOKEN"
+```
+
+Or paste it into the `BOT_TOKEN` line near the top of `igdl_bot.py`.
+
+### 3. Set the admin password
+
+The bot stores only a SHA-256 hash, never the password itself. Generate the hash:
 
 ```bash
 python -c "import hashlib; print(hashlib.sha256('YOUR_PASSWORD'.encode()).hexdigest())"
 ```
 
-4. Run it:
+Paste the result into `ADMIN_PASSWORD_HASH` in `igdl_bot.py`.
+
+### 4. Run the bot
 
 ```bash
 python igdl_bot.py
 ```
 
-That's it. The database (`bot.db`) is created on first run. Only run one instance at a time — two bots polling the same token will fight each other and Telegram will return conflicts.
+That's it. The SQLite database is created automatically on the first run.
 
-## Admin panel
+> [!IMPORTANT]
+> Run only one instance with the same bot token. Two polling instances will conflict with each other on Telegram.
 
-Send `/admin` to the bot, enter the password, and you get the panel:
+## ⚙️ Configuration
 
-- **Users** — list of everyone who started the bot
-- **Broadcast** — send a message to all users (except blocked ones)
-- **Block / unblock** — block a user by their numeric Telegram id
-- **User files** — see what a user downloaded
-- **Today's report** — new users and download count for today
-- **Channels** — add, remove and list forced-join channels. After adding a channel the bot tells you whether it's an admin there or not
-- **Cooldown** — set the wait between downloads in seconds (`0` turns it off)
+| Setting | Where | Purpose |
+| --- | --- | --- |
+| `TELEGRAM_BOT_TOKEN` | Environment variable | Your Telegram bot token. |
+| `BOT_TOKEN` | Top of `igdl_bot.py` | Alternative place for the token if you do not use an environment variable. |
+| `ADMIN_PASSWORD_HASH` | Top of `igdl_bot.py` | SHA-256 hash of the admin-panel password. |
+| `DEFAULT_CHANNELS` | Top of `igdl_bot.py` | Optional forced-join channels used before channels are managed from the admin panel. |
+| `cookies.txt` | Next to `igdl_bot.py` | Optional Instagram login cookies for private or login-limited posts. |
+| Cooldown | Admin panel | Seconds each user must wait between successful downloads; `0` disables it. |
 
-Send `/cancel` any time to leave an admin step.
+## 🛠️ Admin panel
 
-## Private posts and cookies
+Send `/admin` to the bot and enter your password.
 
-Public posts work with no login. If Instagram asks for a login (private accounts, or when it temporarily limits anonymous downloads), the bot can't get the media. To fix that, download as a logged-in user:
+| Tool | Description |
+| --- | --- |
+| **Users** | List everyone who has started the bot. |
+| **Broadcast** | Send a message to all non-blocked users. |
+| **Block / unblock** | Control access by numeric Telegram user ID. |
+| **User files** | Review a user's recent downloads and resend recent files. |
+| **Today's report** | See new users and today's download count. |
+| **Channels** | Add, remove, and list forced-join channels. The bot also reports whether it is an admin in each channel. |
+| **Cooldown** | Change the per-user wait between downloads. |
 
-1. In your desktop browser, log in to instagram.com.
-2. Install the "Get cookies.txt LOCALLY" extension and export the cookies for instagram.com.
-3. Save the file as `cookies.txt` next to `igdl_bot.py` and restart the bot.
+Send `/cancel` at any time to leave an admin step.
 
-The bot will then download with your account. Note that a private account still has to be one you follow — cookies don't open accounts you don't have access to. Treat `cookies.txt` like a password: don't share it, and if it ever leaks, log out of Instagram everywhere to invalidate it.
+> The user-facing bot supports Persian, Arabic, English, and Russian. The admin panel is currently in Persian.
 
-## How it works
+## 🎵 Music search
 
-- Downloads go through `yt-dlp` (videos/reels) and `instaloader` (photo posts). Each download is retried up to 3 times with a few seconds in between, because Instagram sometimes returns an empty response for a minute or two.
-- After a successful download the Telegram `file_id` is saved in `bot.db`. A repeat link is re-sent from that id: no download, no re-upload. If the id ever stops working, the cache entry is dropped and the post is downloaded fresh.
-- Downloaded files are archived under `downloads/<user_id>/`, so the music button keeps working on videos you got earlier.
-- Music search extracts the first 12 seconds of audio with ffmpeg, recognizes it with Shazam, and searches for similar tracks. Picking one downloads it as MP3 from YouTube.
+Every downloaded video can include a **Search music** button:
 
-## Limitations
+1. The bot extracts the first 12 seconds of audio with ffmpeg.
+2. Shazam identifies the track.
+3. Up to five similar results are shown as buttons.
+4. Pick one and the bot downloads it as an MP3 from YouTube.
+5. The song is cached, so the same track can be re-sent instantly next time.
 
-- Telegram doesn't accept files over 50 MB, so very long videos are refused with a message.
-- An album holds at most 10 files, so a carousel with more slides is split into several albums.
-- Instagram rate-limits anonymous downloads. If you hit "temporary limit" errors often, use `cookies.txt` (above) and don't hammer it.
-- Music recognition needs a video with audible music; it won't find anything on silent clips.
+## 🍪 Private posts and cookies
 
-## Files
+Public Instagram posts work without logging in. Private posts, and posts Instagram temporarily limits for anonymous downloads, may require a logged-in session.
 
-- `igdl_bot.py` — the whole bot, one file
-- `bot.db` — SQLite database (users, channels, admins, downloads, settings, caches), created on first run
-- `downloads/` — archived downloads, one folder per user
+To download as a logged-in Instagram user:
 
-## Credits
+1. Log in to [instagram.com](https://www.instagram.com/) in your desktop browser.
+2. Install the **Get cookies.txt LOCALLY** browser extension.
+3. Export the cookies for `instagram.com`.
+4. Save the exported file as `cookies.txt` next to `igdl_bot.py`.
+5. Restart the bot.
+
+Cookies do not unlock private accounts you do not follow. Your Instagram account still needs access to the post.
+
+> [!WARNING]
+> Treat `cookies.txt` like a password. Do not commit it to GitHub or share it. If it leaks, log out of Instagram everywhere to invalidate the session.
+
+## 🧠 How it works
+
+- **Videos and reels** are downloaded with `yt-dlp`.
+- **Photo posts and carousels** are downloaded with `instaloader`, because yt-dlp only handles video formats.
+- Failed Instagram downloads are retried up to three times, since Instagram sometimes returns an empty response for a short period.
+- After a successful send, Telegram's `file_id` is saved in SQLite. A repeated link is re-sent from cache without downloading or uploading the file again.
+- Downloaded media is archived under `downloads/<user_id>/`, which also keeps music search available for previously downloaded videos.
+- If a cached `file_id` stops working, the cache entry is removed and the post is downloaded again automatically.
+
+## 📁 Project files
+
+| File | Purpose |
+| --- | --- |
+| `igdl_bot.py` | The complete bot in one Python file. |
+| `bot.db` | SQLite database for users, channels, admins, downloads, settings, and caches. Created on first run. |
+| `downloads/` | Archived downloads, separated by Telegram user ID. |
+| `cookies.txt` | Optional Instagram session cookies. Never share or commit this file. |
+
+## ⚠️ Limitations
+
+- Telegram bots cannot send files larger than **50 MB**, so very long or high-bitrate videos may be refused.
+- A Telegram album contains at most **10 files**; larger carousels are split into multiple albums.
+- Instagram may rate-limit anonymous downloads. If temporary-limit errors happen often, use `cookies.txt` and avoid excessive requests.
+- Music recognition needs audible music in the video. Silent clips will not produce a result.
+- Private content is available only when the logged-in Instagram account can already view it.
+
+## 🤝 Contributing
+
+Bug reports, feature ideas, and pull requests are welcome. If you find a problem, open an issue with the Instagram link type, the error message, and the steps needed to reproduce it — but never include your bot token or `cookies.txt`.
+
+## ⭐ Support the project
+
+If IGDL Bot saves you time, consider giving the repository a star. It helps other people discover the project.
+
+## 🙏 Credits
 
 Music recognition runs on [ShazamIO](https://github.com/shazamio/ShazamIO) — thanks to its developer, dotX12.
 
-## License
+## 📄 License
 
-MIT
+Released under the [MIT License](LICENSE).
