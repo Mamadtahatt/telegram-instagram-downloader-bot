@@ -6,6 +6,8 @@
 
 لینک اینستاگرام رو بفرست و ریلز، پست، عکس، ویدیو یا کاروسل رو همراه کپشنش توی چت تحویل بگیر؛ بدون اینکه لازم باشه بری سراغ سایت‌های دانلودر.
 
+<img src="assets/igdl-demo.png" alt="دموی IGDL FastRobot: ارسال لینک اینستاگرام، انتخاب کیفیت، دریافت فایل و پیدا کردن موسیقی" width="100%">
+
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![aiogram 3](https://img.shields.io/badge/aiogram-3-2CA5E0?style=for-the-badge&logo=telegram&logoColor=white)](https://docs.aiogram.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge)](LICENSE)
