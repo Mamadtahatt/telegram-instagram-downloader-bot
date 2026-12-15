@@ -6,6 +6,8 @@
 
 Send an Instagram link and get the reel, post, photo, video, or carousel back in chat — with its caption, an optional music search, and no separate downloader website.
 
+<img src="assets/igdl-demo.png" alt="IGDL FastRobot demo: send an Instagram link, choose quality, get the media and find its music" width="100%">
+
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![aiogram 3](https://img.shields.io/badge/aiogram-3-2CA5E0?style=for-the-badge&logo=telegram&logoColor=white)](https://docs.aiogram.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge)](LICENSE)
