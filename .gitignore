@@ -1,0 +1,13 @@
+.env
+.env.*
+!.env.example
+cookies.txt
+bot.db
+*.db
+*.sqlite
+*.sqlite3
+downloads/
+__pycache__/
+*.pyc
+.venv/
+venv/
